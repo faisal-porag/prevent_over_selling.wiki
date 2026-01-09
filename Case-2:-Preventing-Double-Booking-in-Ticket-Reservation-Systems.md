@@ -13,7 +13,6 @@
 
 ---
 
-![alt](url)
 <img width="1536" height="1024" alt="Optimistic Locking" src="https://github.com/user-attachments/assets/e6ba2c9a-aab1-4a4d-9d26-79a2e187575e" />
 
 
