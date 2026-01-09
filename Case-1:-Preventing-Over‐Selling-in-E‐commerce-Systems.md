@@ -1,3 +1,5 @@
+
+<img width="1536" height="1024" alt="Optimistic Locking" src="https://github.com/user-attachments/assets/73080920-8a1d-40dc-a2ce-6df6170f21a5" />
 # Preventing Over-Selling in E-commerce Systems
 
 ## Table of Contents
