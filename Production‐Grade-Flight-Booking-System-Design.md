@@ -301,6 +301,188 @@ CREATE TABLE seat_locks (
     expires_at TIMESTAMP NOT NULL,
     INDEX idx_expiry (expires_at)
 );
+
+-- ============================================
+-- SAMPLE DATA ENTRIES
+-- ============================================
+
+-- Insert sample flights
+INSERT INTO flights (flight_id, flight_number, airline_code, origin, destination, departure_time, arrival_time, aircraft_type, status, created_at, updated_at) VALUES
+-- United Airlines flights
+('a1b2c3d4-e5f6-4789-a1b2-c3d4e5f6a7b8', 'UA1234', 'UA', 'JFK', 'LAX', '2026-02-15 08:00:00', '2026-02-15 11:30:00', 'Boeing 777-300ER', 'SCHEDULED', NOW(), NOW()),
+('b2c3d4e5-f6a7-4890-b2c3-d4e5f6a7b8c9', 'UA5678', 'UA', 'LAX', 'JFK', '2026-02-15 14:00:00', '2026-02-15 22:15:00', 'Boeing 787-9', 'SCHEDULED', NOW(), NOW()),
+('c3d4e5f6-a7b8-4901-c3d4-e5f6a7b8c9d0', 'UA9012', 'UA', 'ORD', 'LHR', '2026-03-10 17:30:00', '2026-03-11 07:45:00', 'Boeing 777-200', 'SCHEDULED', NOW(), NOW()),
+
+-- American Airlines flights
+('d4e5f6a7-b8c9-4012-d4e5-f6a7b8c9d0e1', 'AA2345', 'AA', 'MIA', 'CDG', '2026-05-20 19:00:00', '2026-05-21 09:30:00', 'Airbus A330-300', 'SCHEDULED', NOW(), NOW()),
+('e5f6a7b8-c9d0-4123-e5f6-a7b8c9d0e1f2', 'AA6789', 'AA', 'DFW', 'NRT', '2026-04-05 13:45:00', '2026-04-06 17:30:00', 'Boeing 787-8', 'SCHEDULED', NOW(), NOW()),
+
+-- Delta Air Lines flights
+('f6a7b8c9-d0e1-4234-f6a7-b8c9d0e1f2a3', 'DL3456', 'DL', 'ATL', 'CDG', '2026-06-12 18:00:00', '2026-06-13 08:15:00', 'Airbus A350-900', 'SCHEDULED', NOW(), NOW()),
+('a7b8c9d0-e1f2-4345-a7b8-c9d0e1f2a3b4', 'DL7890', 'DL', 'SEA', 'ICN', '2026-07-22 01:30:00', '2026-07-23 05:45:00', 'Airbus A330-900neo', 'SCHEDULED', NOW(), NOW()),
+
+-- Southwest Airlines (domestic)
+('b8c9d0e1-f2a3-4456-b8c9-d0e1f2a3b4c5', 'WN1122', 'WN', 'LAX', 'LAS', '2026-02-20 10:00:00', '2026-02-20 11:15:00', 'Boeing 737-800', 'SCHEDULED', NOW(), NOW()),
+('c9d0e1f2-a3b4-4567-c9d0-e1f2a3b4c5d6', 'WN3344', 'WN', 'DEN', 'PHX', '2026-03-15 14:30:00', '2026-03-15 16:00:00', 'Boeing 737 MAX 8', 'SCHEDULED', NOW(), NOW()),
+
+-- JetBlue Airways
+('d0e1f2a3-b4c5-4678-d0e1-f2a3b4c5d6e7', 'B61234', 'B6', 'BOS', 'MCO', '2026-04-10 07:00:00', '2026-04-10 10:30:00', 'Airbus A321', 'SCHEDULED', NOW(), NOW());
+
+-- Insert inventory for each flight (Economy, Premium Economy, Business, First Class)
+
+-- UA1234: JFK to LAX (Boeing 777-300ER - 364 seats)
+INSERT INTO flight_inventory (inventory_id, flight_id, class_type, total_seats, available_seats, price, version, updated_at) VALUES
+('inv-001', 'a1b2c3d4-e5f6-4789-a1b2-c3d4e5f6a7b8', 'ECONOMY', 264, 180, 299.99, 0, NOW()),
+('inv-002', 'a1b2c3d4-e5f6-4789-a1b2-c3d4e5f6a7b8', 'PREMIUM_ECONOMY', 38, 25, 549.99, 0, NOW()),
+('inv-003', 'a1b2c3d4-e5f6-4789-a1b2-c3d4e5f6a7b8', 'BUSINESS', 50, 32, 1299.99, 0, NOW()),
+('inv-004', 'a1b2c3d4-e5f6-4789-a1b2-c3d4e5f6a7b8', 'FIRST', 12, 8, 2499.99, 0, NOW());
+
+-- UA5678: LAX to JFK (Boeing 787-9 - 252 seats)
+INSERT INTO flight_inventory (inventory_id, flight_id, class_type, total_seats, available_seats, price, version, updated_at) VALUES
+('inv-005', 'b2c3d4e5-f6a7-4890-b2c3-d4e5f6a7b8c9', 'ECONOMY', 176, 95, 319.99, 0, NOW()),
+('inv-006', 'b2c3d4e5-f6a7-4890-b2c3-d4e5f6a7b8c9', 'PREMIUM_ECONOMY', 32, 18, 589.99, 0, NOW()),
+('inv-007', 'b2c3d4e5-f6a7-4890-b2c3-d4e5f6a7b8c9', 'BUSINESS', 44, 28, 1399.99, 0, NOW());
+
+-- UA9012: ORD to LHR (Boeing 777-200 - 269 seats)
+INSERT INTO flight_inventory (inventory_id, flight_id, class_type, total_seats, available_seats, price, version, updated_at) VALUES
+('inv-008', 'c3d4e5f6-a7b8-4901-c3d4-e5f6a7b8c9d0', 'ECONOMY', 203, 145, 649.99, 0, NOW()),
+('inv-009', 'c3d4e5f6-a7b8-4901-c3d4-e5f6a7b8c9d0', 'BUSINESS', 50, 35, 3299.99, 0, NOW()),
+('inv-010', 'c3d4e5f6-a7b8-4901-c3d4-e5f6a7b8c9d0', 'FIRST', 16, 12, 5999.99, 0, NOW());
+
+-- AA2345: MIA to CDG (Airbus A330-300 - 287 seats)
+INSERT INTO flight_inventory (inventory_id, flight_id, class_type, total_seats, available_seats, price, version, updated_at) VALUES
+('inv-011', 'd4e5f6a7-b8c9-4012-d4e5-f6a7b8c9d0e1', 'ECONOMY', 237, 168, 789.99, 0, NOW()),
+('inv-012', 'd4e5f6a7-b8c9-4012-d4e5-f6a7b8c9d0e1', 'BUSINESS', 50, 38, 3599.99, 0, NOW());
+
+-- AA6789: DFW to NRT (Boeing 787-8 - 226 seats)
+INSERT INTO flight_inventory (inventory_id, flight_id, class_type, total_seats, available_seats, price, version, updated_at) VALUES
+('inv-013', 'e5f6a7b8-c9d0-4123-e5f6-a7b8c9d0e1f2', 'ECONOMY', 176, 92, 1299.99, 0, NOW()),
+('inv-014', 'e5f6a7b8-c9d0-4123-e5f6-a7b8c9d0e1f2', 'BUSINESS', 50, 41, 4899.99, 0, NOW());
+
+-- DL3456: ATL to CDG (Airbus A350-900 - 306 seats)
+INSERT INTO flight_inventory (inventory_id, flight_id, class_type, total_seats, available_seats, price, version, updated_at) VALUES
+('inv-015', 'f6a7b8c9-d0e1-4234-f6a7-b8c9d0e1f2a3', 'ECONOMY', 226, 156, 699.99, 0, NOW()),
+('inv-016', 'f6a7b8c9-d0e1-4234-f6a7-b8c9d0e1f2a3', 'PREMIUM_ECONOMY', 32, 22, 1199.99, 0, NOW()),
+('inv-017', 'f6a7b8c9-d0e1-4234-f6a7-b8c9d0e1f2a3', 'BUSINESS', 48, 36, 3799.99, 0, NOW());
+
+-- DL7890: SEA to ICN (Airbus A330-900neo - 277 seats)
+INSERT INTO flight_inventory (inventory_id, flight_id, class_type, total_seats, available_seats, price, version, updated_at) VALUES
+('inv-018', 'a7b8c9d0-e1f2-4345-a7b8-c9d0e1f2a3b4', 'ECONOMY', 217, 183, 1499.99, 0, NOW()),
+('inv-019', 'a7b8c9d0-e1f2-4345-a7b8-c9d0e1f2a3b4', 'BUSINESS', 60, 48, 5299.99, 0, NOW());
+
+-- WN1122: LAX to LAS (Boeing 737-800 - 175 seats, Economy only)
+INSERT INTO flight_inventory (inventory_id, flight_id, class_type, total_seats, available_seats, price, version, updated_at) VALUES
+('inv-020', 'b8c9d0e1-f2a3-4456-b8c9-d0e1f2a3b4c5', 'ECONOMY', 175, 88, 79.99, 0, NOW());
+
+-- WN3344: DEN to PHX (Boeing 737 MAX 8 - 175 seats, Economy only)
+INSERT INTO flight_inventory (inventory_id, flight_id, class_type, total_seats, available_seats, price, version, updated_at) VALUES
+('inv-021', 'c9d0e1f2-a3b4-4567-c9d0-e1f2a3b4c5d6', 'ECONOMY', 175, 124, 89.99, 0, NOW());
+
+-- B61234: BOS to MCO (Airbus A321 - 200 seats)
+INSERT INTO flight_inventory (inventory_id, flight_id, class_type, total_seats, available_seats, price, version, updated_at) VALUES
+('inv-022', 'd0e1f2a3-b4c5-4678-d0e1-f2a3b4c5d6e7', 'ECONOMY', 162, 127, 149.99, 0, NOW()),
+('inv-023', 'd0e1f2a3-b4c5-4678-d0e1-f2a3b4c5d6e7', 'PREMIUM_ECONOMY', 38, 31, 249.99, 0, NOW());
+
+-- Insert sample seat locks (active booking sessions)
+INSERT INTO seat_locks (lock_id, inventory_id, session_id, seats_locked, locked_at, expires_at) VALUES
+-- User currently booking 2 seats on UA1234 Economy
+('lock-001', 'inv-001', 'session-abc123', 2, NOW(), NOW() + INTERVAL '15 minutes'),
+
+-- User holding 4 seats on AA2345 Economy
+('lock-002', 'inv-011', 'session-def456', 4, NOW(), NOW() + INTERVAL '15 minutes'),
+
+-- Business class booking in progress on DL3456
+('lock-003', 'inv-017', 'session-ghi789', 1, NOW(), NOW() + INTERVAL '15 minutes'),
+
+-- Expired lock (should be cleaned up by background job)
+('lock-004', 'inv-020', 'session-jkl012', 3, NOW() - INTERVAL '20 minutes', NOW() - INTERVAL '5 minutes');
+
+-- ============================================
+-- QUERY EXAMPLES
+-- ============================================
+
+-- Query 1: Find all available flights from JFK to LAX on a specific date
+SELECT 
+    f.flight_number,
+    f.airline_code,
+    f.departure_time,
+    f.arrival_time,
+    fi.class_type,
+    fi.available_seats,
+    fi.price
+FROM flights f
+JOIN flight_inventory fi ON f.flight_id = fi.flight_id
+WHERE f.origin = 'JFK'
+  AND f.destination = 'LAX'
+  AND DATE(f.departure_time) = '2026-02-15'
+  AND fi.available_seats > 0
+  AND f.status = 'SCHEDULED'
+ORDER BY f.departure_time, fi.price;
+
+-- Query 2: Get cheapest economy flights for a route
+SELECT 
+    f.flight_number,
+    f.airline_code,
+    f.departure_time,
+    f.arrival_time,
+    fi.price,
+    fi.available_seats
+FROM flights f
+JOIN flight_inventory fi ON f.flight_id = fi.flight_id
+WHERE f.origin = 'ATL'
+  AND f.destination = 'CDG'
+  AND fi.class_type = 'ECONOMY'
+  AND fi.available_seats > 0
+  AND f.status = 'SCHEDULED'
+ORDER BY fi.price ASC
+LIMIT 5;
+
+-- Query 3: Check seat availability considering locks
+SELECT 
+    fi.inventory_id,
+    fi.class_type,
+    fi.available_seats,
+    COALESCE(SUM(sl.seats_locked), 0) as currently_locked,
+    fi.available_seats - COALESCE(SUM(sl.seats_locked), 0) as truly_available
+FROM flight_inventory fi
+LEFT JOIN seat_locks sl ON fi.inventory_id = sl.inventory_id 
+    AND sl.expires_at > NOW()
+WHERE fi.flight_id = 'a1b2c3d4-e5f6-4789-a1b2-c3d4e5f6a7b8'
+GROUP BY fi.inventory_id, fi.class_type, fi.available_seats;
+
+-- Query 4: Cleanup expired locks (background job)
+DELETE FROM seat_locks
+WHERE expires_at < NOW();
+
+-- Query 5: Get all flights with low availability (less than 10 seats)
+SELECT 
+    f.flight_number,
+    f.airline_code,
+    f.origin,
+    f.destination,
+    f.departure_time,
+    fi.class_type,
+    fi.available_seats
+FROM flights f
+JOIN flight_inventory fi ON f.flight_id = fi.flight_id
+WHERE fi.available_seats < 10
+  AND fi.available_seats > 0
+  AND f.departure_time > NOW()
+ORDER BY fi.available_seats ASC;
+
+-- Query 6: Revenue analysis per flight
+SELECT 
+    f.flight_number,
+    f.airline_code,
+    f.origin || '-' || f.destination as route,
+    SUM((fi.total_seats - fi.available_seats) * fi.price) as revenue,
+    SUM(fi.total_seats - fi.available_seats) as seats_sold,
+    SUM(fi.total_seats) as total_capacity,
+    ROUND(100.0 * SUM(fi.total_seats - fi.available_seats) / SUM(fi.total_seats), 2) as load_factor
+FROM flights f
+JOIN flight_inventory fi ON f.flight_id = fi.flight_id
+GROUP BY f.flight_id, f.flight_number, f.airline_code, f.origin, f.destination
+ORDER BY revenue DESC;
 ```
 
 **Concurrency Control:**
