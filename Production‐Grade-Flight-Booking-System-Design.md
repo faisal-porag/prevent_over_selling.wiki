@@ -1,0 +1,1192 @@
+# Production-Grade Flight Booking System Design
+
+## 1. System Overview
+
+A flight booking system enables users to search, book, and manage flight reservations while handling complex operations like inventory management, payment processing, and real-time seat availability.
+
+### Core Requirements
+- Handle 10,000+ concurrent users
+- 99.99% uptime SLA
+- Sub-second search response times
+- ACID compliance for bookings
+- PCI DSS compliance for payments
+- Real-time inventory synchronization
+
+## 2. High-Level Architecture
+
+### Microservices Architecture
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                     API Gateway / Load Balancer              │
+│                    (Kong / AWS ALB / NGINX)                  │
+└────────────────────────┬────────────────────────────────────┘
+                         │
+        ┌────────────────┼────────────────┐
+        │                │                │
+┌───────▼───────┐ ┌─────▼──────┐ ┌──────▼────────┐
+│  Search       │ │  Booking   │ │  User         │
+│  Service      │ │  Service   │ │  Service      │
+└───────────────┘ └────────────┘ └───────────────┘
+        │                │                │
+┌───────▼───────┐ ┌─────▼──────┐ ┌──────▼────────┐
+│  Inventory    │ │  Payment   │ │  Notification │
+│  Service      │ │  Service   │ │  Service      │
+└───────────────┘ └────────────┘ └───────────────┘
+        │                │                │
+┌───────▼───────┐ ┌─────▼──────┐ ┌──────▼────────┐
+│  Pricing      │ │  Analytics │ │  Partner      │
+│  Service      │ │  Service   │ │  Integration  │
+└───────────────┘ └────────────┘ └───────────────┘
+```
+
+## 3. Core Services Design
+
+### 3.1 Search Service
+
+**Responsibilities:**
+- Flight search with filters (date, price, stops, airlines)
+- Caching frequently searched routes
+- Aggregating results from multiple sources
+
+**Technology Stack:**
+- Language: Go / Java (high performance)
+- Cache: Redis Cluster (distributed caching)
+- Search Engine: Elasticsearch (for complex queries)
+- Message Queue: Kafka (for async updates)
+
+**API Design:**
+```json
+POST /api/v1/flights/search
+{
+  "origin": "JFK",
+  "destination": "LAX",
+  "departureDate": "2026-02-15",
+  "returnDate": "2026-02-22",
+  "passengers": {
+    "adults": 2,
+    "children": 1,
+    "infants": 0
+  },
+  "class": "economy",
+  "filters": {
+    "maxStops": 1,
+    "airlines": ["UA", "AA"],
+    "maxPrice": 1000
+  }
+}
+```
+
+**Caching Strategy:**
+- L1: Application-level cache (Caffeine/Guava) - 5 min TTL
+- L2: Redis cache - 15 min TTL
+- Cache key: `search:{origin}:{dest}:{date}:{passengers}:{class}`
+- Invalidation: Time-based + event-driven (price changes)
+
+**Cache Key Examples:**
+
+```java
+// Example 1: Basic search
+// User searches: JFK to LAX, Feb 15 2026, 2 adults, Economy
+String cacheKey1 = "search:JFK:LAX:2026-02-15:2A-0C-0I:economy";
+
+// Example 2: With children and infants
+// User searches: ORD to LHR, Mar 10 2026, 2 adults, 1 child, 1 infant, Business
+String cacheKey2 = "search:ORD:LHR:2026-03-10:2A-1C-1I:business";
+
+// Example 3: Solo traveler
+// User searches: SFO to NRT, Apr 5 2026, 1 adult, Premium Economy
+String cacheKey3 = "search:SFO:NRT:2026-04-05:1A-0C-0I:premium_economy";
+
+// Example 4: Family trip
+// User searches: MIA to CDG, May 20 2026, 2 adults, 3 children, Economy
+String cacheKey4 = "search:MIA:CDG:2026-05-20:2A-3C-0I:economy";
+
+// Implementation
+@Service
+public class FlightSearchCacheService {
+    
+    @Autowired
+    private RedisTemplate<String, String> redisTemplate;
+    
+    private static final int CACHE_TTL_MINUTES = 15;
+    
+    // Generate cache key from search request
+    public String generateCacheKey(FlightSearchRequest request) {
+        return String.format("search:%s:%s:%s:%dA-%dC-%dI:%s",
+            request.getOrigin(),
+            request.getDestination(),
+            request.getDepartureDate(),
+            request.getPassengers().getAdults(),
+            request.getPassengers().getChildren(),
+            request.getPassengers().getInfants(),
+            request.getCabinClass().toLowerCase()
+        );
+    }
+    
+    // Try to get from cache
+    public Optional<FlightSearchResult> getFromCache(String cacheKey) {
+        String cachedJson = redisTemplate.opsForValue().get(cacheKey);
+        if (cachedJson != null) {
+            logger.info("Cache HIT for key: {}", cacheKey);
+            return Optional.of(objectMapper.readValue(cachedJson, FlightSearchResult.class));
+        }
+        logger.info("Cache MISS for key: {}", cacheKey);
+        return Optional.empty();
+    }
+    
+    // Store in cache
+    public void storeInCache(String cacheKey, FlightSearchResult result) {
+        String json = objectMapper.writeValueAsString(result);
+        redisTemplate.opsForValue().set(
+            cacheKey, 
+            json, 
+            CACHE_TTL_MINUTES, 
+            TimeUnit.MINUTES
+        );
+        logger.info("Cached result for key: {} with TTL: {} minutes", 
+            cacheKey, CACHE_TTL_MINUTES);
+    }
+    
+    // Invalidate cache when prices change
+    public void invalidateRoute(String origin, String destination, LocalDate date) {
+        // Pattern matching to delete all related keys
+        String pattern = String.format("search:%s:%s:%s:*", origin, destination, date);
+        Set<String> keys = redisTemplate.keys(pattern);
+        if (keys != null && !keys.isEmpty()) {
+            redisTemplate.delete(keys);
+            logger.info("Invalidated {} cache entries for route {}-{} on {}", 
+                keys.size(), origin, destination, date);
+        }
+    }
+}
+
+// Usage in Search Service
+@Service
+public class FlightSearchService {
+    
+    @Autowired
+    private FlightSearchCacheService cacheService;
+    
+    @Autowired
+    private FlightDataProvider dataProvider;
+    
+    public FlightSearchResult searchFlights(FlightSearchRequest request) {
+        // Generate cache key
+        String cacheKey = cacheService.generateCacheKey(request);
+        // Example: "search:JFK:LAX:2026-02-15:2A-0C-0I:economy"
+        
+        // Try cache first
+        Optional<FlightSearchResult> cached = cacheService.getFromCache(cacheKey);
+        if (cached.isPresent()) {
+            return cached.get();
+        }
+        
+        // Cache miss - fetch from data source
+        FlightSearchResult result = dataProvider.search(request);
+        
+        // Store in cache for future requests
+        cacheService.storeInCache(cacheKey, result);
+        
+        return result;
+    }
+}
+
+// Real-world scenarios:
+
+// Scenario 1: High-traffic route during peak hours
+// Multiple users search JFK to LAX for the same date
+Request 1: search:JFK:LAX:2026-02-15:1A-0C-0I:economy (Cache MISS - fetches from DB)
+Request 2: search:JFK:LAX:2026-02-15:1A-0C-0I:economy (Cache HIT - serves from Redis)
+Request 3: search:JFK:LAX:2026-02-15:2A-0C-0I:economy (Cache MISS - different passengers)
+Request 4: search:JFK:LAX:2026-02-15:1A-0C-0I:economy (Cache HIT - same as Request 1)
+
+// Scenario 2: Price update triggers cache invalidation
+Time 10:00 AM: User searches, result cached
+Time 10:05 AM: Airline updates prices for JFK-LAX route
+Time 10:05 AM: System invalidates cache keys: search:JFK:LAX:2026-02-15:*
+Time 10:10 AM: Next search is Cache MISS, fetches fresh prices
+
+// Scenario 3: Different cabin classes
+search:SFO:NRT:2026-04-05:2A-0C-0I:economy       (Different cache entry)
+search:SFO:NRT:2026-04-05:2A-0C-0I:business      (Different cache entry)
+search:SFO:NRT:2026-04-05:2A-0C-0I:first         (Different cache entry)
+
+// Monitoring cache performance
+@Component
+public class CacheMetrics {
+    
+    private final MeterRegistry registry;
+    private Counter cacheHits;
+    private Counter cacheMisses;
+    
+    public CacheMetrics(MeterRegistry registry) {
+        this.registry = registry;
+        this.cacheHits = Counter.builder("cache.hits")
+            .tag("cache", "flight_search")
+            .register(registry);
+        this.cacheMisses = Counter.builder("cache.misses")
+            .tag("cache", "flight_search")
+            .register(registry);
+    }
+    
+    public void recordCacheHit() {
+        cacheHits.increment();
+    }
+    
+    public void recordCacheMiss() {
+        cacheMisses.increment();
+    }
+    
+    public double getCacheHitRatio() {
+        double hits = cacheHits.count();
+        double misses = cacheMisses.count();
+        return hits / (hits + misses);
+    }
+}
+```
+
+**Benefits of this caching approach:**
+- Reduces database load by 70-80% for popular routes
+- Sub-50ms response time for cached results
+- Automatic invalidation ensures price accuracy
+- Separate cache entries for different passenger combinations
+- Easy to monitor and optimize cache hit ratio
+
+### 3.2 Inventory Service
+
+**Responsibilities:**
+- Real-time seat availability tracking
+- Inventory locking during booking
+- Synchronization with airline systems
+
+**Database Schema:**
+```sql
+-- Flights table
+CREATE TABLE flights (
+    flight_id UUID PRIMARY KEY,
+    flight_number VARCHAR(10) NOT NULL,
+    airline_code VARCHAR(3) NOT NULL,
+    origin VARCHAR(3) NOT NULL,
+    destination VARCHAR(3) NOT NULL,
+    departure_time TIMESTAMP NOT NULL,
+    arrival_time TIMESTAMP NOT NULL,
+    aircraft_type VARCHAR(50),
+    status VARCHAR(20),
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    INDEX idx_route_date (origin, destination, departure_time)
+);
+
+-- Inventory table
+CREATE TABLE flight_inventory (
+    inventory_id UUID PRIMARY KEY,
+    flight_id UUID REFERENCES flights(flight_id),
+    class_type VARCHAR(20) NOT NULL,
+    total_seats INT NOT NULL,
+    available_seats INT NOT NULL,
+    price DECIMAL(10,2) NOT NULL,
+    version INT NOT NULL DEFAULT 0, -- Optimistic locking
+    updated_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE(flight_id, class_type)
+);
+
+-- Seat locks table (temporary holds)
+CREATE TABLE seat_locks (
+    lock_id UUID PRIMARY KEY,
+    inventory_id UUID REFERENCES flight_inventory(inventory_id),
+    session_id VARCHAR(100) NOT NULL,
+    seats_locked INT NOT NULL,
+    locked_at TIMESTAMP DEFAULT NOW(),
+    expires_at TIMESTAMP NOT NULL,
+    INDEX idx_expiry (expires_at)
+);
+```
+
+**Concurrency Control:**
+```java
+// Optimistic locking for inventory updates
+@Transactional
+public boolean reserveSeats(UUID inventoryId, int count) {
+    String sql = "UPDATE flight_inventory " +
+                 "SET available_seats = available_seats - ?, " +
+                 "    version = version + 1 " +
+                 "WHERE inventory_id = ? " +
+                 "  AND available_seats >= ? " +
+                 "  AND version = ?";
+    
+    int updated = jdbcTemplate.update(sql, 
+        count, inventoryId, count, currentVersion);
+    
+    return updated > 0;
+}
+```
+
+### 3.3 Booking Service
+
+**Responsibilities:**
+- Booking creation and management
+- Saga pattern for distributed transactions
+- PNR (Passenger Name Record) generation
+
+**Database Schema:**
+```sql
+-- Bookings table
+CREATE TABLE bookings (
+    booking_id UUID PRIMARY KEY,
+    pnr VARCHAR(6) UNIQUE NOT NULL,
+    user_id UUID NOT NULL,
+    booking_status VARCHAR(20) NOT NULL,
+    total_amount DECIMAL(10,2) NOT NULL,
+    currency VARCHAR(3) DEFAULT 'USD',
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    INDEX idx_user (user_id),
+    INDEX idx_pnr (pnr),
+    INDEX idx_status (booking_status)
+);
+
+-- Booking flights (supports multi-city)
+CREATE TABLE booking_flights (
+    booking_flight_id UUID PRIMARY KEY,
+    booking_id UUID REFERENCES bookings(booking_id),
+    flight_id UUID REFERENCES flights(flight_id),
+    inventory_id UUID REFERENCES flight_inventory(inventory_id),
+    sequence_number INT NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+-- Passengers
+CREATE TABLE passengers (
+    passenger_id UUID PRIMARY KEY,
+    booking_id UUID REFERENCES bookings(booking_id),
+    first_name VARCHAR(100) NOT NULL,
+    last_name VARCHAR(100) NOT NULL,
+    date_of_birth DATE NOT NULL,
+    gender VARCHAR(10),
+    passport_number VARCHAR(20),
+    passport_expiry DATE,
+    nationality VARCHAR(3),
+    seat_number VARCHAR(5),
+    created_at TIMESTAMP DEFAULT NOW()
+);
+```
+
+**Booking Flow (Saga Pattern):**
+```
+1. Create Booking (PENDING)
+   ↓ Success / ↓ Failure
+2. Reserve Inventory → Compensate: Release Inventory
+   ↓ Success / ↓ Failure
+3. Process Payment → Compensate: Refund Payment
+   ↓ Success / ↓ Failure
+4. Confirm Booking → Compensate: Cancel Booking
+   ↓ Success / ↓ Failure
+5. Send Confirmation → Compensate: Send Cancellation
+   ↓
+6. Update Status (CONFIRMED)
+```
+
+**Implementation:**
+```java
+@Service
+public class BookingSaga {
+    
+    @Transactional
+    public BookingResult executeBooking(BookingRequest request) {
+        SagaInstance saga = new SagaInstance();
+        
+        try {
+            // Step 1: Create booking
+            Booking booking = saga.execute(
+                () -> createBooking(request),
+                (booking) -> deleteBooking(booking.getId())
+            );
+            
+            // Step 2: Lock inventory
+            saga.execute(
+                () -> inventoryService.lockSeats(request),
+                (lock) -> inventoryService.releaseLock(lock.getId())
+            );
+            
+            // Step 3: Process payment
+            Payment payment = saga.execute(
+                () -> paymentService.processPayment(booking),
+                (payment) -> paymentService.refund(payment.getId())
+            );
+            
+            // Step 4: Confirm with airline
+            saga.execute(
+                () -> airlineService.confirmBooking(booking),
+                (confirmation) -> airlineService.cancelBooking(confirmation)
+            );
+            
+            // Step 5: Send notifications
+            notificationService.sendConfirmation(booking);
+            
+            saga.complete();
+            return BookingResult.success(booking);
+            
+        } catch (Exception e) {
+            saga.compensate();
+            return BookingResult.failure(e.getMessage());
+        }
+    }
+}
+```
+
+### 3.4 Payment Service
+
+**Responsibilities:**
+- Payment processing (credit card, PayPal, etc.)
+- PCI DSS compliance
+- Fraud detection
+- Refund processing
+
+**Technology Stack:**
+- Payment Gateway: Stripe / Braintree / Adyen
+- Fraud Detection: Stripe Radar / Custom ML models
+- Database: PostgreSQL (encrypted sensitive data)
+
+**Security Measures:**
+```java
+// Never store full credit card numbers
+// Use tokenization via payment gateway
+
+@Service
+public class PaymentService {
+    
+    public PaymentResult processPayment(PaymentRequest request) {
+        // 1. Tokenize card with payment gateway
+        String token = stripeClient.createToken(
+            request.getCardNumber(),
+            request.getExpiry(),
+            request.getCvv()
+        );
+        
+        // 2. Fraud check
+        FraudScore score = fraudDetection.analyze(request);
+        if (score.getRisk() > THRESHOLD) {
+            return PaymentResult.fraudSuspected();
+        }
+        
+        // 3. Process payment
+        Charge charge = stripeClient.charge(
+            token,
+            request.getAmount(),
+            request.getCurrency()
+        );
+        
+        // 4. Store only non-sensitive data
+        paymentRepository.save(Payment.builder()
+            .bookingId(request.getBookingId())
+            .amount(request.getAmount())
+            .currency(request.getCurrency())
+            .gatewayChargeId(charge.getId())
+            .lastFourDigits(request.getLastFour())
+            .status("COMPLETED")
+            .build());
+        
+        return PaymentResult.success(charge);
+    }
+}
+```
+
+**Database Schema:**
+```sql
+CREATE TABLE payments (
+    payment_id UUID PRIMARY KEY,
+    booking_id UUID REFERENCES bookings(booking_id),
+    amount DECIMAL(10,2) NOT NULL,
+    currency VARCHAR(3) NOT NULL,
+    payment_method VARCHAR(50) NOT NULL,
+    gateway_transaction_id VARCHAR(255),
+    last_four_digits VARCHAR(4),
+    status VARCHAR(20) NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    INDEX idx_booking (booking_id)
+);
+
+-- Never store full card numbers or CVV
+-- Use payment gateway tokens only
+```
+
+### 3.5 User Service
+
+**Responsibilities:**
+- User authentication and authorization
+- Profile management
+- Frequent flyer integration
+
+**Technology Stack:**
+- Authentication: JWT / OAuth 2.0
+- Password Hashing: Bcrypt / Argon2
+- Session Store: Redis
+
+**Security Implementation:**
+```java
+@Service
+public class AuthenticationService {
+    
+    public AuthResult authenticate(String email, String password) {
+        User user = userRepository.findByEmail(email)
+            .orElseThrow(() -> new AuthException("Invalid credentials"));
+        
+        // Verify password
+        if (!passwordEncoder.matches(password, user.getPasswordHash())) {
+            auditLog.recordFailedLogin(email);
+            throw new AuthException("Invalid credentials");
+        }
+        
+        // Check account status
+        if (user.isLocked()) {
+            throw new AuthException("Account locked");
+        }
+        
+        // Generate JWT
+        String token = jwtService.generateToken(user);
+        
+        // Store session
+        sessionStore.createSession(user.getId(), token);
+        
+        auditLog.recordSuccessfulLogin(email);
+        return AuthResult.success(token, user);
+    }
+}
+```
+
+### 3.6 Notification Service
+
+**Responsibilities:**
+- Email confirmations
+- SMS alerts
+- Push notifications
+- Booking reminders
+
+**Technology Stack:**
+- Email: SendGrid / AWS SES
+- SMS: Twilio / AWS SNS
+- Push: Firebase Cloud Messaging
+- Queue: RabbitMQ / AWS SQS
+
+**Implementation:**
+```java
+@Service
+public class NotificationService {
+    
+    @Async
+    public void sendBookingConfirmation(Booking booking) {
+        NotificationEvent event = NotificationEvent.builder()
+            .type("BOOKING_CONFIRMATION")
+            .userId(booking.getUserId())
+            .bookingId(booking.getId())
+            .build();
+        
+        // Send to queue for async processing
+        messageQueue.publish("notifications", event);
+    }
+    
+    @KafkaListener(topics = "notifications")
+    public void processNotification(NotificationEvent event) {
+        User user = userService.getUser(event.getUserId());
+        Booking booking = bookingService.getBooking(event.getBookingId());
+        
+        // Send email
+        emailService.send(EmailTemplate.builder()
+            .to(user.getEmail())
+            .template("booking-confirmation")
+            .data(Map.of("booking", booking, "user", user))
+            .build());
+        
+        // Send SMS if opted in
+        if (user.isSmsEnabled()) {
+            smsService.send(user.getPhone(), 
+                "Booking confirmed: " + booking.getPnr());
+        }
+        
+        // Send push notification
+        if (user.isPushEnabled()) {
+            pushService.send(user.getDeviceToken(),
+                "Flight Booked", 
+                "Your flight to " + booking.getDestination());
+        }
+    }
+}
+```
+
+## 4. Database Design
+
+### 4.1 Database Selection
+
+**Primary Database: PostgreSQL**
+- ACID compliance for bookings
+- Strong consistency requirements
+- Complex relational queries
+- JSON support for flexible data
+
+**Caching Layer: Redis**
+- Search results caching
+- Session management
+- Rate limiting
+- Real-time inventory counts
+
+**Analytics: ClickHouse / BigQuery**
+- Time-series data
+- Complex analytical queries
+- Large-scale data aggregation
+
+### 4.2 Database Scaling Strategy
+
+**Vertical Scaling:**
+- Start with powerful single instance
+- 32+ CPU cores, 128GB+ RAM
+- NVMe SSDs for performance
+
+**Horizontal Scaling:**
+```
+┌─────────────────────────────────┐
+│      Application Layer          │
+└────────────┬────────────────────┘
+             │
+┌────────────▼────────────────────┐
+│    Connection Pool (PgBouncer)  │
+└────────────┬────────────────────┘
+             │
+    ┌────────┴────────┐
+    │                 │
+┌───▼────┐      ┌────▼────┐
+│ Master │◄────►│ Replica │
+│  (RW)  │      │  (RO)   │
+└────────┘      └─────────┘
+                      │
+                ┌─────▼────┐
+                │ Replica  │
+                │  (RO)    │
+                └──────────┘
+```
+
+**Partitioning Strategy:**
+```sql
+-- Partition bookings by creation date
+CREATE TABLE bookings (
+    booking_id UUID,
+    created_at TIMESTAMP,
+    -- other fields
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE bookings_2026_01 PARTITION OF bookings
+    FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+
+CREATE TABLE bookings_2026_02 PARTITION OF bookings
+    FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
+```
+
+**Sharding Strategy:**
+```
+User-based sharding for user data:
+- Shard key: user_id % num_shards
+- Shard 1: Users 0-999999
+- Shard 2: Users 1000000-1999999
+- Shard 3: Users 2000000-2999999
+
+Time-based sharding for bookings:
+- Shard key: booking_date
+- Shard 1: Historical data (> 1 year old)
+- Shard 2: Recent data (< 1 year old)
+- Shard 3: Active bookings
+```
+
+## 5. API Design
+
+### 5.1 RESTful API Endpoints
+
+```
+Authentication:
+POST   /api/v1/auth/register
+POST   /api/v1/auth/login
+POST   /api/v1/auth/refresh
+POST   /api/v1/auth/logout
+
+Search:
+POST   /api/v1/flights/search
+GET    /api/v1/flights/{flightId}
+GET    /api/v1/flights/{flightId}/seats
+
+Booking:
+POST   /api/v1/bookings
+GET    /api/v1/bookings/{bookingId}
+GET    /api/v1/bookings/user/{userId}
+PUT    /api/v1/bookings/{bookingId}/cancel
+PUT    /api/v1/bookings/{bookingId}/modify
+
+Payment:
+POST   /api/v1/payments
+GET    /api/v1/payments/{paymentId}
+POST   /api/v1/payments/{paymentId}/refund
+
+User:
+GET    /api/v1/users/profile
+PUT    /api/v1/users/profile
+GET    /api/v1/users/bookings
+```
+
+### 5.2 API Versioning
+
+- URL versioning: `/api/v1/`, `/api/v2/`
+- Maintain backward compatibility for 2 versions
+- Deprecation notices 6 months in advance
+
+### 5.3 Rate Limiting
+
+```java
+@Configuration
+public class RateLimitConfig {
+    
+    @Bean
+    public RateLimiter searchRateLimiter() {
+        return RateLimiter.create(
+            100, // requests per minute
+            Duration.ofMinutes(1),
+            RedisRateLimiter.builder()
+                .keyPrefix("search")
+                .redisTemplate(redisTemplate)
+                .build()
+        );
+    }
+    
+    @Bean
+    public RateLimiter bookingRateLimiter() {
+        return RateLimiter.create(
+            10, // bookings per hour per user
+            Duration.ofHours(1),
+            RedisRateLimiter.builder()
+                .keyPrefix("booking")
+                .redisTemplate(redisTemplate)
+                .build()
+        );
+    }
+}
+```
+
+## 6. Infrastructure & Deployment
+
+### 6.1 Cloud Architecture (AWS Example)
+
+```
+┌──────────────────────────────────────────────────────┐
+│                   Route 53 (DNS)                     │
+└────────────────────┬─────────────────────────────────┘
+                     │
+┌────────────────────▼─────────────────────────────────┐
+│              CloudFront (CDN)                        │
+└────────────────────┬─────────────────────────────────┘
+                     │
+┌────────────────────▼─────────────────────────────────┐
+│         Application Load Balancer (ALB)              │
+└────────────────────┬─────────────────────────────────┘
+                     │
+        ┌────────────┴────────────┐
+        │                         │
+┌───────▼────────┐       ┌───────▼────────┐
+│  ECS Cluster   │       │  ECS Cluster   │
+│  (AZ-1)        │       │  (AZ-2)        │
+│                │       │                │
+│ - Search Svc   │       │ - Search Svc   │
+│ - Booking Svc  │       │ - Booking Svc  │
+│ - User Svc     │       │ - User Svc     │
+└────────────────┘       └────────────────┘
+        │                         │
+        └────────────┬────────────┘
+                     │
+┌────────────────────▼─────────────────────────────────┐
+│              RDS PostgreSQL (Multi-AZ)               │
+│              ElastiCache Redis (Cluster)             │
+│              S3 (Static Assets, Backups)             │
+└──────────────────────────────────────────────────────┘
+```
+
+### 6.2 Container Configuration
+
+**Dockerfile Example:**
+```dockerfile
+FROM eclipse-temurin:17-jre-alpine
+
+# Security: Run as non-root user
+RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+
+WORKDIR /app
+
+# Copy application
+COPY target/booking-service.jar app.jar
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=3s --start-period=40s \
+  CMD wget -q -O - http://localhost:8080/actuator/health || exit 1
+
+USER appuser
+
+EXPOSE 8080
+
+ENTRYPOINT ["java", \
+  "-Xms512m", \
+  "-Xmx2g", \
+  "-XX:+UseG1GC", \
+  "-XX:MaxGCPauseMillis=200", \
+  "-jar", "app.jar"]
+```
+
+**Kubernetes Deployment:**
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: booking-service
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: booking-service
+  template:
+    metadata:
+      labels:
+        app: booking-service
+    spec:
+      containers:
+      - name: booking-service
+        image: booking-service:1.0.0
+        ports:
+        - containerPort: 8080
+        env:
+        - name: DB_HOST
+          valueFrom:
+            secretKeyRef:
+              name: db-secrets
+              key: host
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "2Gi"
+            cpu: "2000m"
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: 8080
+          initialDelaySeconds: 20
+          periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: booking-service
+spec:
+  selector:
+    app: booking-service
+  ports:
+  - port: 80
+    targetPort: 8080
+  type: ClusterIP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: booking-service-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: booking-service
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
+```
+
+### 6.3 CI/CD Pipeline
+
+```yaml
+# .github/workflows/deploy.yml
+name: Deploy to Production
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Run unit tests
+        run: ./gradlew test
+      - name: Run integration tests
+        run: ./gradlew integrationTest
+      - name: Security scan
+        run: ./gradlew dependencyCheckAnalyze
+      
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Build Docker image
+        run: docker build -t booking-service:${{ github.sha }} .
+      - name: Push to ECR
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin $ECR_REGISTRY
+          docker push booking-service:${{ github.sha }}
+  
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to ECS
+        run: |
+          aws ecs update-service --cluster production --service booking-service \
+            --force-new-deployment
+      - name: Wait for deployment
+        run: aws ecs wait services-stable --cluster production --services booking-service
+```
+
+## 7. Monitoring & Observability
+
+### 7.1 Metrics Collection
+
+**Key Metrics:**
+```
+Business Metrics:
+- Bookings per minute
+- Conversion rate (searches → bookings)
+- Average booking value
+- Cancellation rate
+
+Performance Metrics:
+- API response time (p50, p95, p99)
+- Database query time
+- Cache hit ratio
+- Error rate
+
+Infrastructure Metrics:
+- CPU utilization
+- Memory usage
+- Disk I/O
+- Network throughput
+```
+
+**Prometheus Configuration:**
+```yaml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: 'booking-service'
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        action: keep
+        regex: booking-service
+      - source_labels: [__meta_kubernetes_pod_ip]
+        target_label: instance
+```
+
+### 7.2 Distributed Tracing
+
+**OpenTelemetry Integration:**
+```java
+@Configuration
+public class TracingConfig {
+    
+    @Bean
+    public OpenTelemetry openTelemetry() {
+        Resource resource = Resource.getDefault()
+            .merge(Resource.create(
+                Attributes.of(ResourceAttributes.SERVICE_NAME, "booking-service")));
+        
+        SdkTracerProvider tracerProvider = SdkTracerProvider.builder()
+            .addSpanProcessor(BatchSpanProcessor.builder(
+                JaegerGrpcSpanExporter.builder()
+                    .setEndpoint("http://jaeger:14250")
+                    .build()
+            ).build())
+            .setResource(resource)
+            .build();
+        
+        return OpenTelemetrySdk.builder()
+            .setTracerProvider(tracerProvider)
+            .buildAndRegisterGlobal();
+    }
+}
+```
+
+### 7.3 Logging Strategy
+
+```java
+// Structured logging with correlation IDs
+@Component
+public class LoggingFilter extends OncePerRequestFilter {
+    
+    @Override
+    protected void doFilterInternal(HttpServletRequest request,
+                                    HttpServletResponse response,
+                                    FilterChain filterChain) {
+        String correlationId = request.getHeader("X-Correlation-ID");
+        if (correlationId == null) {
+            correlationId = UUID.randomUUID().toString();
+        }
+        
+        MDC.put("correlationId", correlationId);
+        MDC.put("userId", getUserId(request));
+        
+        try {
+            logger.info("Request started", 
+                Map.of("method", request.getMethod(),
+                       "uri", request.getRequestURI()));
+            
+            filterChain.doFilter(request, response);
+            
+            logger.info("Request completed",
+                Map.of("status", response.getStatus(),
+                       "duration", getDuration()));
+        } finally {
+            MDC.clear();
+        }
+    }
+}
+```
+
+**Log Aggregation:**
+- ELK Stack (Elasticsearch, Logstash, Kibana)
+- CloudWatch Logs
+- Splunk
+
+### 7.4 Alerting Rules
+
+```yaml
+groups:
+  - name: booking_alerts
+    interval: 30s
+    rules:
+      - alert: HighErrorRate
+        expr: rate(http_requests_total{status=~"5.."}[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High error rate detected"
+          description: "Error rate is {{ $value }}%"
+      
+      - alert: HighResponseTime
+        expr: histogram_quantile(0.95, http_request_duration_seconds) > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High response time"
+          description: "P95 latency is {{ $value }}s"
+      
+      - alert: LowInventory
+        expr: available_seats < 10
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Low seat availability"
+          description: "Only {{ $value }} seats remaining"
+```
+
+## 8. Security
+
+### 8.1 Authentication & Authorization
+
+```java
+// JWT-based authentication
+@Configuration
+@EnableWebSecurity
+public class SecurityConfig extends WebSecurityConfigurerAdapter {
+    
+    @Override
+    protected void configure(HttpSecurity http) throws Exception {
+        http
+            .csrf().disable()
+            .sessionManagement()
+                .sessionCreationPolicy(SessionCreationPolicy.STATELESS)
+            .and()
+            .authorizeRequests()
+                .antMatchers("/api/v1/auth/**").permitAll()
+                .antMatchers("/api/v1/flights/search").permitAll()
+                .antMatchers("/api/v1/bookings/**").authenticated()
+                .antMatchers("/api/v1/admin/**").hasRole("ADMIN")
+            .and()
+            .addFilterBefore(jwtAuthenticationFilter(), 
+                UsernamePasswordAuthenticationFilter.class);
+    }
+}
+```
+
+### 8.2 Data Encryption
+
+```
+Encryption at Rest:
+- Database: AES-256 encryption
+- S3 Buckets: Server-side encryption (SSE-S3/SSE-KMS)
+- Backups: Encrypted snapshots
+
+Encryption in Transit:
+- TLS 1.3 for all API communications
+- Certificate pinning for mobile apps
+- VPN for internal service communication
+```
+
+### 8.3 PCI DSS Compliance
+
+```
+Requirements:
+1. Never store full card numbers (use tokenization)
+2. Encrypt cardholder data in transit
+3. Implement strong access control
+4. Regular security audits
+5. Maintain audit logs
+6. Regular vulnerability scans
+
+Implementation:
+- Use PCI-compliant payment gateway (Stripe, Braintree)
+- Tokenize card data immediately
+- Store only last 4 digits for reference
+- Implement network segmentation
+- Regular penetration testing
+```
+
+### 8.4 DDoS Protection
+
+```
+Layers of Protection:
+1. CloudFlare / AWS Shield (L3/L4 DDoS)
+2. WAF rules (L7 attacks)
+3. Rate limiting (per IP, per user)
+4. CAPTCHA for
