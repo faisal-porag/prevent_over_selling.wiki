@@ -504,6 +504,479 @@ public boolean reserveSeats(UUID inventoryId, int count) {
 }
 ```
 
+***
+<html><head></head><body><h1>Seat Locks Table - Complete Guide</h1>
+<h2>1. Purpose &amp; Problem It Solves</h2>
+<h3>The Problem: Double Booking</h3>
+<p>Imagine this scenario <strong>without</strong> seat locks:</p>
+<pre><code>Timeline:
+10:00:00 - User A searches for flight UA1234 → sees 5 seats available
+10:00:05 - User B searches for same flight → sees 5 seats available
+10:00:10 - User A adds 3 seats to cart and goes to payment page
+10:00:15 - User B adds 3 seats to cart and goes to payment page
+10:00:20 - User A completes payment → system tries to book 3 seats
+10:00:25 - User B completes payment → system tries to book 3 seats
+❌ PROBLEM: Only 5 seats exist, but 6 seats were "sold"!
+</code></pre>
+<h3>The Solution: Temporary Seat Locks</h3>
+<p>The <code>seat_locks</code> table creates <strong>temporary reservations</strong> that prevent this double-booking during the checkout process.</p>
+<pre><code>Timeline WITH seat locks:
+10:00:00 - User A searches for flight UA1234 → sees 5 seats available
+10:00:10 - User A adds 3 seats to cart
+          → System creates lock: 3 seats locked, expires in 15 minutes
+          → Available seats: 5 - 3 = 2 remaining
+10:00:15 - User B searches for same flight → sees only 2 seats available
+10:00:20 - User B adds 2 seats to cart
+          → System creates lock: 2 seats locked
+          → Available seats: 0 remaining
+10:00:25 - User C searches → sees "SOLD OUT"
+✅ SOLUTION: No double booking possible!
+</code></pre>
+<h2>2. Table Structure Explained</h2>
+<pre><code class="language-sql">CREATE TABLE seat_locks (
+    lock_id UUID PRIMARY KEY,              -- Unique identifier for each lock
+    inventory_id UUID REFERENCES flight_inventory(inventory_id), -- Which flight/class
+    session_id VARCHAR(100) NOT NULL,      -- Which user/browser session
+    seats_locked INT NOT NULL,             -- How many seats are held
+    locked_at TIMESTAMP DEFAULT NOW(),     -- When the lock was created
+    expires_at TIMESTAMP NOT NULL,         -- When the lock expires
+    INDEX idx_expiry (expires_at)          -- Fast cleanup of expired locks
+);
+</code></pre>
+<h3>Field-by-Field Explanation</h3>
+
+Field | Purpose | Example Value
+-- | -- | --
+lock_id | Unique ID for this specific lock | 550e8400-e29b-41d4-a716-446655440000
+inventory_id | Links to specific flight + cabin class | inv-001 (UA1234 Economy)
+session_id | Identifies which user holds the lock | user_123_session_abc or browser session ID
+seats_locked | Number of seats temporarily reserved | 2 (holding 2 seats)
+locked_at | When the reservation started | 2026-01-11 10:30:00
+expires_at | When the reservation expires | 2026-01-11 10:45:00 (15 min later)
+
+
+<h2>3. Real-World User Journey</h2>
+<h3>Step-by-Step Booking Process</h3>
+<pre><code>┌─────────────────────────────────────────────────────────────┐
+│ Step 1: User Searches for Flights                          │
+│ - User searches JFK → LAX on Feb 15                        │
+│ - System shows available flights                            │
+│ - NO LOCKS YET                                              │
+└─────────────────────────────────────────────────────────────┘
+                            ↓
+┌─────────────────────────────────────────────────────────────┐
+│ Step 2: User Selects Flight &amp; Seats                        │
+│ - User clicks "Book" on UA1234, selects 2 economy seats    │
+│ - System checks: available_seats &gt;= 2? ✓ Yes               │
+│                                                              │
+│ SQL EXECUTED:                                               │
+│ INSERT INTO seat_locks (                                    │
+│   lock_id, inventory_id, session_id,                        │
+│   seats_locked, locked_at, expires_at                       │
+│ ) VALUES (                                                  │
+│   gen_random_uuid(),                                        │
+│   'inv-001',                   -- UA1234 Economy            │
+│   'session-abc123',            -- User's session            │
+│   2,                           -- 2 seats                   │
+│   NOW(),                                                    │
+│   NOW() + INTERVAL '15 minutes'                             │
+│ );                                                          │
+│                                                              │
+│ LOCK CREATED! ✓                                             │
+└─────────────────────────────────────────────────────────────┘
+                            ↓
+┌─────────────────────────────────────────────────────────────┐
+│ Step 3: User on Payment Page (0-15 minutes)                │
+│ - User fills in passenger details                           │
+│ - User enters payment information                           │
+│ - Seats remain LOCKED during this time                      │
+│ - Other users CANNOT book these seats                       │
+│                                                              │
+│ Timer: 14:23 remaining ⏰                                   │
+└─────────────────────────────────────────────────────────────┘
+                            ↓
+                    ┌───────┴────────┐
+                    │                │
+        ┌───────────▼──────┐  ┌─────▼────────────┐
+        │ Option A:        │  │ Option B:        │
+        │ Payment Success  │  │ User Abandons/   │
+        │                  │  │ Time Expires     │
+        └───────┬──────────┘  └─────┬────────────┘
+                │                   │
+                ↓                   ↓
+    ┌───────────────────┐   ┌──────────────────┐
+    │ Confirm Booking   │   │ Release Lock     │
+    │ - Delete lock     │   │ - Delete lock    │
+    │ - Reduce inventory│   │ - Seats available│
+    └───────────────────┘   └──────────────────┘
+</code></pre>
+<h2>4. Code Implementation</h2>
+<h3>Creating a Seat Lock (Java/Spring Boot)</h3>
+<pre><code class="language-java">@Service
+public class SeatLockService {
+    
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+    
+    private static final int LOCK_DURATION_MINUTES = 15;
+    
+    /**
+     * Attempts to lock seats for a user session
+     * Returns true if successful, false if not enough seats
+     */
+    @Transactional
+    public boolean lockSeats(UUID inventoryId, String sessionId, int seatsRequested) {
+        // 1. Check if enough seats are available (considering existing locks)
+        int availableSeats = getAvailableSeats(inventoryId);
+        
+        if (availableSeats &lt; seatsRequested) {
+            logger.warn("Insufficient seats. Available: {}, Requested: {}", 
+                availableSeats, seatsRequested);
+            return false;
+        }
+        
+        // 2. Create the lock
+        String sql = """
+            INSERT INTO seat_locks (
+                lock_id, inventory_id, session_id, 
+                seats_locked, locked_at, expires_at
+            ) VALUES (?, ?, ?, ?, NOW(), NOW() + INTERVAL '15 minutes')
+            """;
+        
+        UUID lockId = UUID.randomUUID();
+        jdbcTemplate.update(sql, 
+            lockId, inventoryId, sessionId, seatsRequested);
+        
+        logger.info("Created seat lock {} for {} seats, session: {}", 
+            lockId, seatsRequested, sessionId);
+        
+        return true;
+    }
+    
+    /**
+     * Calculates truly available seats 
+     * (total available - currently locked)
+     */
+    private int getAvailableSeats(UUID inventoryId) {
+        String sql = """
+            SELECT 
+                fi.available_seats - COALESCE(SUM(sl.seats_locked), 0) 
+            FROM flight_inventory fi
+            LEFT JOIN seat_locks sl 
+                ON fi.inventory_id = sl.inventory_id 
+                AND sl.expires_at &gt; NOW()
+            WHERE fi.inventory_id = ?
+            GROUP BY fi.available_seats
+            """;
+        
+        return jdbcTemplate.queryForObject(sql, Integer.class, inventoryId);
+    }
+    
+    /**
+     * Releases lock when booking is confirmed
+     */
+    @Transactional
+    public void releaseLock(String sessionId) {
+        String sql = "DELETE FROM seat_locks WHERE session_id = ?";
+        int deleted = jdbcTemplate.update(sql, sessionId);
+        logger.info("Released {} seat lock(s) for session: {}", deleted, sessionId);
+    }
+    
+    /**
+     * Extends lock if user needs more time
+     */
+    @Transactional
+    public boolean extendLock(String sessionId, int additionalMinutes) {
+        String sql = """
+            UPDATE seat_locks 
+            SET expires_at = expires_at + INTERVAL '? minutes'
+            WHERE session_id = ? 
+              AND expires_at &gt; NOW()
+            """;
+        
+        int updated = jdbcTemplate.update(sql, additionalMinutes, sessionId);
+        return updated &gt; 0;
+    }
+}
+</code></pre>
+<h3>Background Job: Cleanup Expired Locks</h3>
+<pre><code class="language-java">@Component
+public class SeatLockCleanupJob {
+    
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+    
+    /**
+     * Runs every minute to clean up expired locks
+     * This frees up seats that users abandoned
+     */
+    @Scheduled(cron = "0 * * * * *") // Every minute
+    public void cleanupExpiredLocks() {
+        String sql = "DELETE FROM seat_locks WHERE expires_at &lt; NOW()";
+        
+        int deleted = jdbcTemplate.update(sql);
+        
+        if (deleted &gt; 0) {
+            logger.info("Cleaned up {} expired seat locks", deleted);
+            
+            // Optional: Send metrics for monitoring
+            metricsService.recordExpiredLocks(deleted);
+        }
+    }
+    
+    /**
+     * More aggressive cleanup for very old locks (backup)
+     */
+    @Scheduled(cron = "0 0 * * * *") // Every hour
+    public void cleanupOldLocks() {
+        String sql = """
+            DELETE FROM seat_locks 
+            WHERE locked_at &lt; NOW() - INTERVAL '1 hour'
+            """;
+        
+        int deleted = jdbcTemplate.update(sql);
+        
+        if (deleted &gt; 0) {
+            logger.warn("Cleaned up {} very old seat locks (possible system issue)", 
+                deleted);
+        }
+    }
+}
+</code></pre>
+<h2>5. Practical Examples</h2>
+<h3>Example 1: Normal Booking Flow</h3>
+<pre><code class="language-sql">-- User starts booking at 10:00:00
+INSERT INTO seat_locks VALUES (
+    'lock-001',
+    'inv-001',           -- UA1234 Economy
+    'session-abc123',
+    2,                   -- 2 seats
+    '2026-01-11 10:00:00',
+    '2026-01-11 10:15:00'  -- Expires in 15 min
+);
+
+-- At 10:05:00, check what other users see:
+SELECT 
+    fi.available_seats - COALESCE(SUM(sl.seats_locked), 0) as available_now
+FROM flight_inventory fi
+LEFT JOIN seat_locks sl ON fi.inventory_id = sl.inventory_id 
+    AND sl.expires_at &gt; NOW()
+WHERE fi.inventory_id = 'inv-001'
+GROUP BY fi.available_seats;
+
+-- Result: If inventory had 180 seats, now shows 178 available
+
+-- At 10:12:00, user completes payment:
+DELETE FROM seat_locks WHERE session_id = 'session-abc123';
+
+UPDATE flight_inventory 
+SET available_seats = available_seats - 2,
+    version = version + 1
+WHERE inventory_id = 'inv-001';
+
+-- Seats now permanently reserved in inventory
+</code></pre>
+<h3>Example 2: User Abandons Booking</h3>
+<pre><code class="language-sql">-- User starts booking at 10:00:00
+INSERT INTO seat_locks VALUES (
+    'lock-002',
+    'inv-001',
+    'session-def456',
+    3,
+    '2026-01-11 10:00:00',
+    '2026-01-11 10:15:00'
+);
+
+-- User closes browser and leaves...
+
+-- At 10:16:00, cleanup job runs:
+DELETE FROM seat_locks WHERE expires_at &lt; NOW();
+-- lock-002 is deleted automatically
+
+-- Seats are now available for other users again!
+</code></pre>
+<h3>Example 3: Multiple Concurrent Users</h3>
+<pre><code class="language-sql">-- 10:00 - User A locks 2 seats
+INSERT INTO seat_locks VALUES 
+    ('lock-a', 'inv-001', 'session-aaa', 2, NOW(), NOW() + INTERVAL '15 min');
+
+-- 10:02 - User B locks 3 seats  
+INSERT INTO seat_locks VALUES 
+    ('lock-b', 'inv-001', 'session-bbb', 3, NOW(), NOW() + INTERVAL '15 min');
+
+-- 10:03 - User C locks 1 seat
+INSERT INTO seat_locks VALUES 
+    ('lock-c', 'inv-001', 'session-ccc', 1, NOW(), NOW() + INTERVAL '15 min');
+
+-- Current state:
+SELECT 
+    fi.available_seats as total_available,
+    COALESCE(SUM(sl.seats_locked), 0) as currently_locked,
+    fi.available_seats - COALESCE(SUM(sl.seats_locked), 0) as truly_available
+FROM flight_inventory fi
+LEFT JOIN seat_locks sl ON fi.inventory_id = sl.inventory_id 
+    AND sl.expires_at &gt; NOW()
+WHERE fi.inventory_id = 'inv-001'
+GROUP BY fi.available_seats;
+
+-- Result:
+-- total_available: 180
+-- currently_locked: 6 (2+3+1)
+-- truly_available: 174
+</code></pre>
+<h2>6. Edge Cases &amp; Handling</h2>
+<h3>Case 1: User Has Multiple Tabs Open</h3>
+<pre><code class="language-java">@Service
+public class SessionLockManager {
+    
+    /**
+     * Prevent user from locking more seats than they should
+     */
+    @Transactional
+    public boolean lockSeats(UUID inventoryId, String sessionId, int seats) {
+        // Check if this session already has a lock
+        String checkSql = """
+            SELECT COUNT(*) FROM seat_locks 
+            WHERE session_id = ? AND expires_at &gt; NOW()
+            """;
+        
+        int existingLocks = jdbcTemplate.queryForObject(checkSql, 
+            Integer.class, sessionId);
+        
+        if (existingLocks &gt; 0) {
+            logger.warn("Session {} already has active locks", sessionId);
+            return false; // Prevent duplicate locks
+        }
+        
+        // Proceed with normal locking...
+        return createLock(inventoryId, sessionId, seats);
+    }
+}
+</code></pre>
+<h3>Case 2: Lock Extension for Slow Users</h3>
+<pre><code class="language-java">@RestController
+public class BookingController {
+    
+    /**
+     * User can request more time if needed
+     * Maximum 2 extensions allowed
+     */
+    @PostMapping("/api/v1/locks/extend")
+    public ResponseEntity&lt;LockExtensionResponse&gt; extendLock(
+            @RequestHeader("X-Session-ID") String sessionId) {
+        
+        // Check how many extensions already happened
+        String sql = """
+            SELECT locked_at, expires_at 
+            FROM seat_locks 
+            WHERE session_id = ? AND expires_at &gt; NOW()
+            """;
+        
+        Map&lt;String, Object&gt; lock = jdbcTemplate.queryForMap(sql, sessionId);
+        
+        Timestamp lockedAt = (Timestamp) lock.get("locked_at");
+        Timestamp expiresAt = (Timestamp) lock.get("expires_at");
+        
+        long totalMinutes = ChronoUnit.MINUTES.between(
+            lockedAt.toInstant(), expiresAt.toInstant());
+        
+        if (totalMinutes &gt;= 30) { // Max 30 minutes total
+            return ResponseEntity.badRequest()
+                .body(new LockExtensionResponse(false, 
+                    "Maximum extension time reached"));
+        }
+        
+        // Grant 10 more minutes
+        boolean extended = seatLockService.extendLock(sessionId, 10);
+        
+        return ResponseEntity.ok(
+            new LockExtensionResponse(extended, "Lock extended by 10 minutes"));
+    }
+}
+</code></pre>
+<h3>Case 3: System Crash Recovery</h3>
+<pre><code class="language-sql">-- On system restart, identify orphaned locks
+-- (locks that should have been cleaned up)
+
+SELECT 
+    sl.lock_id,
+    sl.session_id,
+    sl.seats_locked,
+    sl.locked_at,
+    sl.expires_at,
+    AGE(NOW(), sl.locked_at) as lock_age
+FROM seat_locks sl
+WHERE sl.locked_at &lt; NOW() - INTERVAL '1 hour'
+ORDER BY sl.locked_at;
+
+-- Clean them up
+DELETE FROM seat_locks 
+WHERE locked_at &lt; NOW() - INTERVAL '1 hour';
+</code></pre>
+<h2>7. Monitoring &amp; Alerts</h2>
+<h3>Key Metrics to Track</h3>
+<pre><code class="language-java">@Component
+public class SeatLockMetrics {
+    
+    private final MeterRegistry registry;
+    
+    // Track lock creation rate
+    public void recordLockCreated(UUID inventoryId) {
+        registry.counter("seat_locks.created",
+            "inventory_id", inventoryId.toString()).increment();
+    }
+    
+    // Track lock success vs failure rate
+    public void recordLockAttempt(boolean success) {
+        registry.counter("seat_locks.attempts",
+            "success", String.valueOf(success)).increment();
+    }
+    
+    // Track average lock duration
+    public void recordLockDuration(long milliseconds) {
+        registry.timer("seat_locks.duration").record(
+            Duration.ofMillis(milliseconds));
+    }
+    
+    // Track expired locks (users who abandoned)
+    public void recordExpiredLocks(int count) {
+        registry.counter("seat_locks.expired").increment(count);
+    }
+}
+</code></pre>
+<h3>Alert Rules</h3>
+<pre><code class="language-yaml">alerts:
+  - name: HighLockFailureRate
+    condition: seat_locks.attempts{success="false"} / seat_locks.attempts &gt; 0.3
+    message: "Over 30% of lock attempts failing - possible inventory issues"
+    
+  - name: HighAbandonmentRate
+    condition: seat_locks.expired / seat_locks.created &gt; 0.5
+    message: "Over 50% of users abandoning bookings - UX issue?"
+    
+  - name: StuckLocks
+    condition: count(seat_locks where lock_age &gt; 1 hour) &gt; 10
+    message: "Multiple locks stuck for over 1 hour - system issue"
+</code></pre>
+<h2>8. Benefits Summary</h2>
+<p>✅ <strong>Prevents double booking</strong> - No two users can book the same seat
+✅ <strong>Fair queuing</strong> - First come, first served during checkout
+✅ <strong>Automatic cleanup</strong> - Abandoned locks expire automatically
+✅ <strong>Better user experience</strong> - Shows accurate availability in real-time
+✅ <strong>Protects revenue</strong> - Prevents overselling and angry customers
+✅ <strong>Scalable</strong> - Works with high concurrent user loads</p>
+<h2>9. Common Questions</h2>
+<p><strong>Q: Why not just reduce inventory immediately when user clicks "Book"?</strong>
+A: If user abandons, we'd need to add seats back, which is complex and error-prone.</p>
+<p><strong>Q: Why 15 minutes expiration?</strong>
+A: Industry standard. Long enough for payment, short enough to prevent inventory hoarding.</p>
+<p><strong>Q: What if system crashes during cleanup?</strong>
+A: On restart, a recovery job deletes all locks older than 1 hour as a safety measure.</p>
+<p><strong>Q: Can users extend their lock indefinitely?</strong>
+A: No, maximum 2 extensions (30 minutes total) to prevent abuse.</p>
+<p><strong>Q: What if two users try to lock the last seat simultaneously?</strong>
+A: Database transaction isolation ensures only one succeeds. The other gets "Sold out" message.</p></body></html>
+
 ### 3.3 Booking Service
 
 **Responsibilities:**
@@ -1372,3 +1845,6 @@ Layers of Protection:
 2. WAF rules (L7 attacks)
 3. Rate limiting (per IP, per user)
 4. CAPTCHA for
+***
+
+***
